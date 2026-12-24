@@ -54,7 +54,15 @@ The thumbnail stored inside the avatar is what the VSeeFace avatar picker shows.
 - **Use this view as thumbnail** renders the preview exactly as you have framed it.
 - You can also import or paste your own cover image on the thumbnail card. A thumbnail you set yourself is never replaced by the automatic render.
 
-The preview is a simplified render. It ignores normal maps, toon shading ramps, outlines and blend shapes, so lighting will differ a little from VSeeFace.
+The preview is a simplified render. It ignores normal maps, toon shading ramps and outlines, so lighting will differ a little from VSeeFace.
+
+### Expressions
+
+Below the preview there is a toggle button for every expression (VRM blend shape clip) the avatar defines. Custom expressions, which are usually the ones bound to hotkeys in VSeeFace, come first and are shown in bold; the standard ones (Neutral, A, I, U, E, O, Blink, Joy and so on) follow. Several can be on at once, and **Reset** switches them all off.
+
+Use them to see the model the way a hotkey would show it, for example with a visor or mask hidden so you can check the texture underneath. Hover a button to see which meshes and blend shapes it drives.
+
+The toggles affect the preview and any thumbnail rendered from it, including the automatic one on save. They do not change the saved avatar: its expressions and hotkeys stay exactly as they were. Expressions that only drive an animation or bones (a dance, or eye look directions done with bones) have nothing to show and are listed as not previewable.
 
 ## How textures are resolved
 

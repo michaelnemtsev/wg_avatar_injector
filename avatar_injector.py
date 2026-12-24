@@ -38,6 +38,10 @@ QScrollArea, #gridHost {{ background: #1e2025; border: none; }}
 #sectionTitle {{ color: #c8ccd4; font-size: 11pt; font-weight: 600; padding: 10px 4px 2px 4px; }}
 #pathLabel {{ color: #c8ccd4; }}
 QPushButton, QToolButton {{ padding: 4px 9px; }}
+QPushButton#expression {{ padding: 3px 10px; border: 1px solid #454a56; border-radius: 11px; background: #2a2d34; }}
+QPushButton#expression[custom="true"] {{ border-color: #6b7384; font-weight: 600; }}
+QPushButton#expression:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: #0b1220; }}
+#expressionScroll, #expressionScroll > QWidget > QWidget {{ background: transparent; }}
 QPushButton#primary {{ background: {ACCENT}; color: #0b1220; font-weight: 600; padding: 6px 18px; border-radius: 4px; }}
 QPushButton#primary:disabled {{ background: #3a3f4a; color: #7d838f; }}
 """
@@ -330,6 +334,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_reloads: set = set()
 
         self._build_ui()
+        self._populate_expressions()
         self._update_state()
 
     # ------------------------------------------------------------------- UI
@@ -406,10 +411,36 @@ class MainWindow(QtWidgets.QMainWindow):
             "When skin textures were replaced, the thumbnail stored in the file is rendered again so it shows the new look.\n"
             "A thumbnail you import, paste or set from a view yourself is always kept.")
         self.auto_thumb.setChecked(self.settings.value("auto_thumb", "true") == "true")
+        self.expression_title = QtWidgets.QLabel("Expressions")
+        self.expression_title.setObjectName("sectionTitle")
+        self.expression_hint = QtWidgets.QLabel("")
+        self.expression_hint.setObjectName("hint")
+        self.expression_hint.setWordWrap(True)
+        self.expression_reset = QtWidgets.QPushButton("Reset")
+        self.expression_reset.setToolTip("Switch every expression off")
+        self.expression_reset.clicked.connect(self.reset_expressions)
+        expression_head = QtWidgets.QHBoxLayout()
+        expression_head.addWidget(self.expression_title)
+        expression_head.addStretch(1)
+        expression_head.addWidget(self.expression_reset)
+        self.expression_host = QtWidgets.QWidget()
+        self.expression_flow = FlowLayout(self.expression_host, spacing=5)
+        self.expression_scroll = QtWidgets.QScrollArea()
+        self.expression_scroll.setObjectName("expressionScroll")
+        self.expression_scroll.setWidgetResizable(True)
+        self.expression_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.expression_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.expression_scroll.setMaximumHeight(112)
+        self.expression_scroll.setWidget(self.expression_host)
+        self.expression_buttons: Dict[str, QtWidgets.QPushButton] = {}
+
         side_layout.addWidget(title)
         side_layout.addWidget(hint)
         side_layout.addWidget(self.preview, 1)
         side_layout.addLayout(view_row)
+        side_layout.addLayout(expression_head)
+        side_layout.addWidget(self.expression_scroll)
+        side_layout.addWidget(self.expression_hint)
         side_layout.addWidget(self.auto_thumb)
         splitter.addWidget(side)
         splitter.setStretchFactor(0, 3)
@@ -524,6 +555,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scene = None
             self.preview.set_scene(None, f"The 3D preview is not available for this avatar.\n{exc}")
         QtWidgets.QApplication.restoreOverrideCursor()
+        self._populate_expressions()
         self._update_state()
         message = f"Loaded {os.path.basename(bundle.path)}: {bundle.summary()}."
         if self.scene is not None and self.scene.warnings:
@@ -564,6 +596,61 @@ class MainWindow(QtWidgets.QMainWindow):
             note.setWordWrap(True)
             self.grid_layout.addWidget(note)
         self.grid_layout.addStretch(1)
+
+    # ---------------------------------------------------------- expressions
+
+    def _populate_expressions(self) -> None:
+        while self.expression_flow.count():
+            item = self.expression_flow.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.expression_buttons = {}
+        expressions = self.scene.expressions if self.scene is not None else []
+        shown = [e for e in expressions if e.previewable]
+        hidden = [e.name for e in expressions if not e.previewable]
+        for expression in shown:
+            button = QtWidgets.QPushButton(expression.name)
+            button.setObjectName("expression")
+            button.setCheckable(True)
+            kind = "Custom expression (usually on a hotkey)" if expression.custom else "Standard VRM expression"
+            button.setToolTip(f"{kind}\n{expression.description}")
+            button.setProperty("custom", "true" if expression.custom else "false")
+            button.toggled.connect(self._expressions_toggled)
+            self.expression_flow.addWidget(button)
+            self.expression_buttons[expression.name] = button
+        visible = bool(shown)
+        for widget in (self.expression_title, self.expression_reset, self.expression_scroll):
+            widget.setVisible(visible)
+        notes = []
+        if visible:
+            notes.append("Toggles change the preview and any thumbnail rendered from it. "
+                         "The saved avatar keeps its expressions and hotkeys as they are.")
+        if hidden:
+            notes.append("Not previewable: " + ", ".join(hidden) + ".")
+        self.expression_hint.setText(" ".join(notes))
+        self.expression_hint.setVisible(bool(notes))
+        self.expression_host.updateGeometry()
+
+    def _expressions_toggled(self) -> None:
+        if self.scene is None:
+            return
+        active = [name for name, button in self.expression_buttons.items() if button.isChecked()]
+        try:
+            changed = self.scene.set_expressions(active)
+        except Exception as exc:
+            traceback.print_exc()
+            self.notify(f"That expression could not be applied: {exc}")
+            return
+        self.preview.refresh_batches(changed)
+        self.preview.update()
+        self.notify("Expressions on: " + ", ".join(active) if active else "All expressions off.")
+
+    def reset_expressions(self) -> None:
+        for button in self.expression_buttons.values():
+            button.blockSignals(True)
+            button.setChecked(False)
+            button.blockSignals(False)
+        self._expressions_toggled()
 
     def _push_preview_texture(self, key: TexKey) -> None:
         entry = self.bundle.entry(key) if self.bundle else None
@@ -899,6 +986,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 text += f"\n  material '{material.name}': {material.mode}{glow}"
             for warning in self.scene.warnings:
                 text += f"\n  ! {warning}"
+            if self.scene.expressions:
+                text += "\n\nEXPRESSIONS"
+                for expression in self.scene.expressions:
+                    kind = "custom" if expression.custom else "standard"
+                    state = "  [on in preview]" if expression.name in self.scene.active_expressions else ""
+                    text += f"\n  {expression.name} ({kind}){state}"
+                    for line in expression.description.splitlines():
+                        text += f"\n      {line}"
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle("Texture report")
         dialog.resize(820, 640)

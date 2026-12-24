@@ -232,6 +232,19 @@ class GLRenderer:
             self._buffers.append(buffer)
             self._counts.append(len(batch.vertices))
 
+    def update_batches(self, indices) -> None:
+        """Re-upload batches whose vertices changed (an expression was toggled)."""
+        if self.scene is None:
+            return
+        for index in indices:
+            if 0 <= index < len(self._buffers):
+                data = self.scene.batches[index].vertices.tobytes()
+                buffer = self._buffers[index]
+                buffer.bind()
+                buffer.allocate(data, len(data))
+                buffer.release()
+                self._counts[index] = len(self.scene.batches[index].vertices)
+
     def set_texture(self, key: TexKey, image: Optional[Image.Image]) -> None:
         old = self._textures.pop(key, None)
         if old is not None:
@@ -373,6 +386,7 @@ class PreviewWidget(QtWidgets.QOpenGLWidget):
         self._gl_error = ""
         self._scene_dirty = False
         self._pending_textures: Dict[TexKey, Optional[Image.Image]] = {}
+        self._pending_batches: set = set()
         self._last_pos: Optional[QtCore.QPoint] = None
         self.background = (38, 41, 48)
 
@@ -383,8 +397,14 @@ class PreviewWidget(QtWidgets.QOpenGLWidget):
         self.message = message
         self._scene_dirty = True
         self._pending_textures = {}
+        self._pending_batches = set()
         if scene is not None:
             self.camera = fit_camera(scene)
+        self.update()
+
+    def refresh_batches(self, indices) -> None:
+        """Call after Scene.set_expressions() with the batch indices it returned."""
+        self._pending_batches.update(indices)
         self.update()
 
     def set_texture(self, key: TexKey, image: Optional[Image.Image]) -> None:
@@ -428,6 +448,10 @@ class PreviewWidget(QtWidgets.QOpenGLWidget):
             self._renderer.clear_textures()
             self._renderer.set_scene(self.scene)
             self._scene_dirty = False
+            self._pending_batches = set()
+        if self._pending_batches:
+            self._renderer.update_batches(sorted(self._pending_batches))
+            self._pending_batches = set()
         for key, image in self._pending_textures.items():
             try:
                 self._renderer.set_texture(key, image)

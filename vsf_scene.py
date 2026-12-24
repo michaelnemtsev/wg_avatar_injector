@@ -2,7 +2,9 @@
 
 Skinned meshes are posed with the bone transforms stored in the file (the rest
 pose the avatar was exported in), so the model is assembled the way VSeeFace
-shows it before tracking moves anything.
+shows it before tracking moves anything. The avatar's VRM expressions (blend
+shape clips) are read as well and can be switched on and off, which re-poses
+the affected meshes.
 
 Coordinates are converted from Unity's left-handed space to OpenGL's
 right-handed one by negating X. The model keeps facing +Z.
@@ -11,7 +13,7 @@ right-handed one by negating X. The model keeps facing +Z.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -52,6 +54,109 @@ class DrawBatch:
     renderer: str = ""
 
 
+PRESET_NAMES = {1: "Neutral", 2: "A", 3: "I", 4: "U", 5: "E", 6: "O", 7: "Blink", 8: "Joy", 9: "Angry",
+                10: "Sorrow", 11: "Fun", 12: "LookUp", 13: "LookDown", 14: "LookLeft", 15: "LookRight",
+                16: "Blink_L", 17: "Blink_R"}
+
+
+@dataclass
+class Expression:
+    """A VRM blend shape clip: what VSeeFace triggers from tracking or a hotkey."""
+
+    name: str
+    preset: int = 0
+    binary: bool = False
+    shapes: List[Tuple[str, int, float]] = field(default_factory=list)  # (mesh path, channel, weight 0-100)
+    materials: List[Tuple[str, str, Tuple[float, ...], Tuple[float, ...]]] = field(default_factory=list)
+    previewable: bool = False
+    description: str = ""
+
+    @property
+    def custom(self) -> bool:
+        return self.preset not in PRESET_NAMES
+
+
+class _Part:
+    """One renderer's mesh, kept in local space so it can be re-posed when expressions change."""
+
+    def __init__(self, name: str, path: str, mesh, positions, normals, uvs, blended, own_world, default_weights):
+        self.name, self.path, self.mesh = name, path, mesh
+        self.positions, self.normals, self.uvs = positions, normals, uvs
+        self.blended, self.own_world = blended, own_world
+        self.default_weights: Dict[int, float] = default_weights
+        self.submeshes: List[Tuple[int, np.ndarray]] = []  # (batch index, corner indices)
+        self.applied: Dict[int, float] = {}
+        self._shape_cache: Dict[int, Optional[tuple]] = {}
+
+    def channel_names(self) -> List[str]:
+        shapes = getattr(self.mesh, "m_Shapes", None)
+        return [c.name for c in (getattr(shapes, "channels", None) or [])]
+
+    def _shape(self, channel: int) -> Optional[tuple]:
+        if channel in self._shape_cache:
+            return self._shape_cache[channel]
+        result = None
+        try:
+            shapes = self.mesh.m_Shapes
+            info = shapes.channels[channel]
+            frame_index = info.frameIndex + max(info.frameCount, 1) - 1  # the fully applied frame
+            frame = shapes.shapes[frame_index]
+            full = float(shapes.fullWeights[frame_index]) if frame_index < len(shapes.fullWeights) else 100.0
+            vertices = shapes.vertices[frame.firstVertex: frame.firstVertex + frame.vertexCount]
+            indices = np.fromiter((v.index for v in vertices), dtype=np.int64, count=len(vertices))
+            moves = np.array([(v.vertex.x, v.vertex.y, v.vertex.z) for v in vertices], dtype=np.float64).reshape(-1, 3)
+            turns = None
+            if getattr(frame, "hasNormals", False):
+                turns = np.array([(v.normal.x, v.normal.y, v.normal.z) for v in vertices], dtype=np.float64).reshape(-1, 3)
+            keep = (indices >= 0) & (indices < len(self.positions))
+            result = (indices[keep], moves[keep], turns[keep] if turns is not None else None, full or 100.0)
+        except Exception:
+            result = None
+        self._shape_cache[channel] = result
+        return result
+
+    def pose(self, weights: Dict[int, float], batches: List["DrawBatch"]) -> None:
+        """Apply blend shape weights, skin to world space and refresh this part's draw batches."""
+        positions = self.positions
+        normals = self.normals
+        active = {c: w for c, w in weights.items() if abs(w) > 1e-4}
+        if active:
+            positions = positions.copy()
+            normals = normals.copy() if normals is not None else None
+            for channel, weight in active.items():
+                shape = self._shape(channel)
+                if shape is None:
+                    continue
+                indices, moves, turns, full = shape
+                factor = weight / full
+                np.add.at(positions, indices, moves * factor)
+                if normals is not None and turns is not None:
+                    np.add.at(normals, indices, turns * factor)
+        self.applied = dict(active)
+
+        count = len(positions)
+        homogeneous = np.concatenate([positions, np.ones((count, 1))], axis=1)
+        if self.blended is not None:
+            world = np.einsum("nij,nj->ni", self.blended, homogeneous)[:, :3]
+            world_normals = np.einsum("nij,nj->ni", self.blended[:, :3, :3], normals) if normals is not None else None
+        else:
+            world = (homogeneous @ self.own_world.T)[:, :3]
+            world_normals = normals @ self.own_world[:3, :3].T if normals is not None else None
+
+        # Unity (left-handed) -> OpenGL (right-handed).
+        world[:, 0] *= -1.0
+        if world_normals is not None:
+            world_normals[:, 0] *= -1.0
+
+        for batch_index, corners in self.submeshes:
+            corner_positions = world[corners]
+            corner_normals = world_normals[corners] if world_normals is not None else _flat_normals(corner_positions)
+            lengths = np.linalg.norm(corner_normals, axis=1, keepdims=True)
+            corner_normals = corner_normals / np.where(lengths < 1e-9, 1.0, lengths)
+            packed = np.concatenate([corner_positions, corner_normals, self.uvs[corners]], axis=1)
+            batches[batch_index].vertices = np.ascontiguousarray(packed, dtype=np.float32)
+
+
 @dataclass
 class Scene:
     materials: List[SceneMaterial] = field(default_factory=list)
@@ -60,6 +165,45 @@ class Scene:
     bounds_max: np.ndarray = field(default_factory=lambda: np.ones(3, np.float32))
     head: Optional[np.ndarray] = None
     warnings: List[str] = field(default_factory=list)
+    expressions: List[Expression] = field(default_factory=list)
+    active_expressions: List[str] = field(default_factory=list)
+    parts: List[_Part] = field(default_factory=list, repr=False)
+    base_materials: List[SceneMaterial] = field(default_factory=list, repr=False)
+
+    def parts_for(self, relative_path: str) -> List[_Part]:
+        wanted = relative_path.strip("/")
+        return [p for p in self.parts if p.path == wanted or p.path.endswith("/" + wanted)]
+
+    def set_expressions(self, names) -> List[int]:
+        """Switch the given expressions on (all others off). Returns the draw batches that changed."""
+        wanted = [e for e in self.expressions if e.name in set(names)]
+        self.active_expressions = [e.name for e in wanted]
+
+        targets: Dict[int, Dict[int, float]] = {id(p): dict(p.default_weights) for p in self.parts}
+        for expression in wanted:
+            for path, channel, weight in expression.shapes:
+                for part in self.parts_for(path):
+                    weights = targets[id(part)]
+                    weights[channel] = weights.get(channel, 0.0) + weight
+        changed: List[int] = []
+        for part in self.parts:
+            weights = {c: max(0.0, min(100.0, w)) for c, w in targets[id(part)].items() if abs(w) > 1e-4}
+            if weights != part.applied:
+                part.pose(weights, self.batches)
+                changed.extend(index for index, _ in part.submeshes)
+
+        # Material bindings: start from the stored values, then add each active clip's change.
+        for index, base in enumerate(self.base_materials):
+            material = self.materials[index]
+            material.colour, material.emission_colour = base.colour, base.emission_colour
+            material.main_st, material.emission_st = base.main_st, base.emission_st
+        for expression in wanted:
+            for material_name, value_name, target, base_value in expression.materials:
+                delta = tuple(t - b for t, b in zip(target, base_value))
+                for material in self.materials:
+                    if material.name == material_name:
+                        _apply_material_delta(material, value_name, delta)
+        return changed
 
     def texture_keys(self) -> List[TexKey]:
         keys: List[TexKey] = []
@@ -141,6 +285,18 @@ class _Hierarchy:
             matrix = matrix @ self.local[item]
             self._world[item] = matrix
         return self._world[key]
+
+    def path(self, object_key: TexKey) -> str:
+        """Slash-separated object names from the top of the hierarchy down to this object."""
+        names: List[str] = []
+        cursor = self.transform_of_object.get(object_key)
+        if cursor is None:
+            return self.object_name.get(object_key, "")
+        while cursor is not None and len(names) < 512:
+            owner = self.object_of_transform.get(cursor)
+            names.append(self.object_name.get(owner, "") if owner else "")
+            cursor = self.parent.get(cursor)
+        return "/".join(reversed(names))
 
     def active(self, object_key: TexKey) -> bool:
         cursor = self.transform_of_object.get(object_key)
@@ -240,6 +396,95 @@ def _flat_normals(positions: np.ndarray) -> np.ndarray:
     return np.repeat(normals, 3, axis=0)
 
 
+def _apply_material_delta(material: SceneMaterial, value_name: str, delta: Tuple[float, ...]) -> None:
+    delta = tuple(delta) + (0.0,) * (4 - len(delta))
+    if value_name in MAIN_COLOUR_SLOTS:
+        material.colour = tuple(max(0.0, c + d) for c, d in zip(material.colour, delta))
+    elif value_name in EMISSION_COLOUR_SLOTS:
+        material.emission_colour = tuple(max(0.0, min(1.5, c + d)) for c, d in zip(material.emission_colour, delta[:3]))
+    elif "_ST" in value_name:
+        slot, _, suffix = value_name.partition("_ST")
+        # "_ST" moves both axes, "_ST_S" only U (scale.x, offset.x), "_ST_T" only V.
+        mask = {"": (1, 1, 1, 1), "_S": (1, 0, 1, 0), "_T": (0, 1, 0, 1)}.get(suffix, (1, 1, 1, 1))
+        change = tuple(d * m for d, m in zip(delta, mask))
+        if slot in EMISSION_TEXTURE_SLOTS:
+            material.emission_st = tuple(c + d for c, d in zip(material.emission_st, change))
+        else:
+            material.main_st = tuple(c + d for c, d in zip(material.main_st, change))
+
+
+def _vector(node) -> Tuple[float, ...]:
+    if isinstance(node, dict):
+        if "r" in node:
+            return (node.get("r", 0.0), node.get("g", 0.0), node.get("b", 0.0), node.get("a", 0.0))
+        return (node.get("x", 0.0), node.get("y", 0.0), node.get("z", 0.0), node.get("w", 0.0))
+    return (0.0, 0.0, 0.0, 0.0)
+
+
+def _read_expressions(objects, scene: Scene) -> List[Expression]:
+    """Collect the VRM blend shape clips, in the order the avatar lists them."""
+    clips: Dict[TexKey, Expression] = {}
+    order: List[TexKey] = []
+    for obj in objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        try:
+            tree = obj.read_typetree()
+        except Exception:
+            continue
+        file_name = obj.assets_file.name
+        if "Clips" in tree and isinstance(tree["Clips"], list):
+            for pptr in tree["Clips"]:
+                if isinstance(pptr, dict) and pptr.get("m_PathID"):
+                    order.append((file_name, pptr["m_PathID"]))
+            continue
+        if "BlendShapeName" not in tree or "Values" not in tree:
+            continue
+        preset = int(tree.get("Preset", 0) or 0)
+        name = (tree.get("BlendShapeName") or "").strip() or PRESET_NAMES.get(preset, "") \
+            or (tree.get("m_Name") or "").replace("BlendShape.", "").strip() or "expression"
+        expression = Expression(name=name, preset=preset, binary=bool(tree.get("IsBinary", 0)))
+        for value in tree.get("Values") or []:
+            try:
+                expression.shapes.append((str(value["RelativePath"]), int(value["Index"]), float(value["Weight"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        for value in tree.get("MaterialValues") or []:
+            try:
+                expression.materials.append((str(value["MaterialName"]), str(value["ValueName"]),
+                                             _vector(value["TargetValue"]), _vector(value["BaseValue"])))
+            except (KeyError, TypeError):
+                continue
+        clips[(file_name, obj.path_id)] = expression
+
+    ordered = [clips.pop(key) for key in order if key in clips] + list(clips.values())
+    material_names = {m.name for m in scene.materials}
+    seen = set()
+    result: List[Expression] = []
+    for expression in ordered:
+        if expression.name in seen:
+            continue
+        seen.add(expression.name)
+        notes: List[str] = []
+        for path, channel, weight in expression.shapes:
+            if abs(weight) < 1e-4:
+                continue
+            for part in scene.parts_for(path):
+                names = part.channel_names()
+                if 0 <= channel < len(names):
+                    expression.previewable = True
+                    notes.append(f"{part.name}: {names[channel]} {weight:.0f}%")
+        for material_name, value_name, _, _ in expression.materials:
+            if material_name in material_names:
+                expression.previewable = True
+                notes.append(f"material {material_name}: {value_name}")
+        expression.description = "\n".join(notes) if notes else \
+            "Nothing to show in the preview (it drives an animation or bones, or has no values)."
+        result.append(expression)
+    # Custom clips (the hotkey ones) first, then the standard VRM presets.
+    return sorted(result, key=lambda e: (not e.custom, 0))
+
+
 def build_scene(bundle: AvatarBundle) -> Scene:
     scene = Scene()
     objects = list(bundle.env.objects)
@@ -310,7 +555,7 @@ def build_scene(bundle: AvatarBundle) -> Scene:
                 and len(handler.m_BoneIndices) == count and len(handler.m_BoneWeights) == count
             )
 
-            homogeneous = np.concatenate([positions, np.ones((count, 1))], axis=1)
+            blended = None
             if skinned:
                 palette = np.empty((len(bones), 4, 4))
                 for index, bone in enumerate(bones):
@@ -331,18 +576,13 @@ def build_scene(bundle: AvatarBundle) -> Scene:
                     blended[unweighted] = own_world
                     total = np.where(unweighted, 1.0, total)
                 blended /= total[:, None, None]
-                world_positions = np.einsum("nij,nj->ni", blended, homogeneous)[:, :3]
-                if normals is not None:
-                    normals = np.einsum("nij,nj->ni", blended[:, :3, :3], normals)
-            else:
-                world_positions = (homogeneous @ own_world.T)[:, :3]
-                if normals is not None:
-                    normals = normals @ own_world[:3, :3].T
 
-            # Unity (left-handed) -> OpenGL (right-handed).
-            world_positions[:, 0] *= -1.0
-            if normals is not None:
-                normals[:, 0] *= -1.0
+            default_weights = {
+                index: float(weight)
+                for index, weight in enumerate(getattr(renderer, "m_BlendShapeWeights", None) or [])
+                if abs(float(weight)) > 1e-4
+            }
+            part = _Part(label, hierarchy.path(owner), mesh, positions, normals, uvs, blended, own_world, default_weights)
 
             materials = list(getattr(renderer, "m_Materials", None) or [])
             submeshes = list(getattr(mesh, "m_SubMeshes", None) or [])
@@ -359,12 +599,11 @@ def build_scene(bundle: AvatarBundle) -> Scene:
                 if index_array.size == 0 or index_array.max() >= count or index_array.min() < 0:
                     scene.warnings.append(f"Skipped a submesh of '{label}' with out-of-range indices.")
                     continue
-                corner_positions = world_positions[index_array]
-                corner_normals = normals[index_array] if normals is not None else _flat_normals(corner_positions)
-                lengths = np.linalg.norm(corner_normals, axis=1, keepdims=True)
-                corner_normals = corner_normals / np.where(lengths < 1e-9, 1.0, lengths)
-                packed = np.concatenate([corner_positions, corner_normals, uvs[index_array]], axis=1)
-                scene.batches.append(DrawBatch(material_id, np.ascontiguousarray(packed, dtype=np.float32), label))
+                scene.batches.append(DrawBatch(material_id, np.zeros((0, 8), np.float32), label))
+                part.submeshes.append((len(scene.batches) - 1, index_array))
+            if part.submeshes:
+                part.pose(default_weights, scene.batches)
+                scene.parts.append(part)
         except Exception as exc:
             scene.warnings.append(f"Skipped '{label}': {exc}")
 
@@ -376,6 +615,11 @@ def build_scene(bundle: AvatarBundle) -> Scene:
     scene.bounds_min = finite.min(axis=0)
     scene.bounds_max = finite.max(axis=0)
     scene.head = _find_head(hierarchy, bone_keys, scene)
+    scene.base_materials = [replace(material) for material in scene.materials]
+    try:
+        scene.expressions = _read_expressions(objects, scene)
+    except Exception as exc:
+        scene.warnings.append(f"Expressions could not be read: {exc}")
     return scene
 
 
