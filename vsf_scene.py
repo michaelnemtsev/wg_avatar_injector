@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from PIL import Image
 from UnityPy.helpers.MeshHelper import MeshHandler
 
 from vsf_bundle import AvatarBundle, TexKey, _pairs, shader_name
@@ -43,15 +44,35 @@ class SceneMaterial:
     emission_tex: Optional[TexKey] = None
     emission_st: Tuple[float, float, float, float] = (1.0, 1.0, 0.0, 0.0)
     emission_colour: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-    mode: str = "opaque"  # "opaque" | "cutout" | "transparent"
+    mode: str = "opaque"  # "opaque" | "cutout" | "transparent" | "hidden"
     cutoff: float = 0.5
+    # What the shader shows when a slot is empty: "white", "black" (transparent), "gray", "bump" or "red".
+    main_default: str = "white"
+    emission_default: str = "white"
+    slots: Dict[str, Optional[TexKey]] = field(default_factory=dict)  # every texture slot, None when empty
+    defaults: Dict[str, str] = field(default_factory=dict)  # the shader's default texture per slot
+    vectors: Dict[str, Tuple[float, ...]] = field(default_factory=dict)  # colour and vector properties
+
+
+VERTEX_FLOATS = 9  # position (3), normal (3), uv (2), alpha-cut strength (1)
+
+# Alpha of Unity's built-in default textures, used when a slot is empty.
+DEFAULT_TEXTURE_ALPHA = {"white": 1.0, "black": 0.0, "gray": 0.5, "bump": 0.5, "red": 0.0}
+
+# Shaders whose vertex stage hides geometry depending on textures. The compiled shader in the
+# bundle cannot be run here, so their rules are reproduced in _vertex_rules() below.
+RULE_SHADERS = ("Hoggy/Hat", "Hoggy/Hair")
+
+# Shaders the preview draws faithfully enough as a lit, textured surface.
+KNOWN_SHADER_PREFIXES = ("Standard", "VRM/", "Unlit/", "UniGLTF/", "Legacy Shaders/", "Hoggy/", "Universal Render Pipeline/")
 
 
 @dataclass
 class DrawBatch:
     material: int
-    vertices: np.ndarray  # (n, 8) float32: position, normal, uv, already expanded per triangle corner
+    vertices: np.ndarray  # (n, VERTEX_FLOATS) float32, already expanded per triangle corner
     renderer: str = ""
+    hidden: Optional[np.ndarray] = None  # per corner: removed by the shader's vertex stage
 
 
 PRESET_NAMES = {1: "Neutral", 2: "A", 3: "I", 4: "U", 5: "E", 6: "O", 7: "Blink", 8: "Joy", 9: "Angry",
@@ -79,9 +100,11 @@ class Expression:
 class _Part:
     """One renderer's mesh, kept in local space so it can be re-posed when expressions change."""
 
-    def __init__(self, name: str, path: str, mesh, positions, normals, uvs, blended, own_world, default_weights):
+    def __init__(self, name: str, path: str, mesh, positions, normals, uvs, blended, own_world, default_weights,
+                 uv1=None, colours=None):
         self.name, self.path, self.mesh = name, path, mesh
         self.positions, self.normals, self.uvs = positions, normals, uvs
+        self.uv1, self.colours = uv1, colours  # second UV set and vertex colours, when the mesh has them
         self.blended, self.own_world = blended, own_world
         self.default_weights: Dict[int, float] = default_weights
         self.submeshes: List[Tuple[int, np.ndarray]] = []  # (batch index, corner indices)
@@ -115,8 +138,12 @@ class _Part:
         self._shape_cache[channel] = result
         return result
 
-    def pose(self, weights: Dict[int, float], batches: List["DrawBatch"]) -> None:
-        """Apply blend shape weights, skin to world space and refresh this part's draw batches."""
+    def pose(self, weights: Dict[int, float], batches: List["DrawBatch"], rules=None) -> None:
+        """Apply blend shape weights, skin to world space and refresh this part's draw batches.
+
+        rules(batch_index, part, corners) may return (hidden, cut): which corners the shader's
+        vertex stage removes, and how strongly transparent pixels are cut away at each corner.
+        """
         positions = self.positions
         normals = self.normals
         active = {c: w for c, w in weights.items() if abs(w) > 1e-4}
@@ -148,13 +175,25 @@ class _Part:
         if world_normals is not None:
             world_normals[:, 0] *= -1.0
 
+        # Where a shader "removes" a vertex it moves it to the object's origin, which
+        # collapses the triangles to nothing.
+        origin = self.own_world[:3, 3] * np.array([-1.0, 1.0, 1.0])
+
         for batch_index, corners in self.submeshes:
             corner_positions = world[corners]
             corner_normals = world_normals[corners] if world_normals is not None else _flat_normals(corner_positions)
             lengths = np.linalg.norm(corner_normals, axis=1, keepdims=True)
             corner_normals = corner_normals / np.where(lengths < 1e-9, 1.0, lengths)
-            packed = np.concatenate([corner_positions, corner_normals, self.uvs[corners]], axis=1)
+            hidden, cut = rules(batch_index, self, corners) if rules is not None else (None, None)
+            if hidden is not None and hidden.any():
+                corner_positions = corner_positions.copy()
+                corner_positions[hidden] = origin
+            else:
+                hidden = None
+            cut_column = np.zeros((len(corners), 1)) if cut is None else np.asarray(cut, dtype=np.float64).reshape(-1, 1)
+            packed = np.concatenate([corner_positions, corner_normals, self.uvs[corners], cut_column], axis=1)
             batches[batch_index].vertices = np.ascontiguousarray(packed, dtype=np.float32)
+            batches[batch_index].hidden = hidden
 
 
 @dataclass
@@ -169,6 +208,107 @@ class Scene:
     active_expressions: List[str] = field(default_factory=list)
     parts: List[_Part] = field(default_factory=list, repr=False)
     base_materials: List[SceneMaterial] = field(default_factory=list, repr=False)
+    image_for: Optional[Callable[[TexKey], Optional[Image.Image]]] = field(default=None, repr=False)
+    _alpha_cache: Dict[TexKey, Optional[np.ndarray]] = field(default_factory=dict, repr=False)
+
+    # ------------------------------------------------- shader vertex rules
+
+    def _alpha(self, key: Optional[TexKey]) -> Optional[np.ndarray]:
+        """Alpha channel of a texture as it currently stands (replacements included), or None if absent."""
+        if key is None or self.image_for is None:
+            return None
+        if key not in self._alpha_cache:
+            try:
+                image = self.image_for(key)
+                self._alpha_cache[key] = None if image is None else \
+                    np.asarray(image.convert("RGBA").getchannel("A"), dtype=np.float32) / 255.0
+            except Exception:
+                self._alpha_cache[key] = None
+        return self._alpha_cache[key]
+
+    def sample_alpha(self, material: SceneMaterial, slot: str, uv: np.ndarray) -> np.ndarray:
+        """What tex2Dlod(slot, uv).a gives in the shader: bilinear, repeating, mip 0."""
+        uv = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
+        alpha = self._alpha(material.slots.get(slot))
+        if alpha is None:
+            default = material.defaults.get(slot, "white")
+            return np.full(len(uv), DEFAULT_TEXTURE_ALPHA.get(default, 1.0))
+        height, width = alpha.shape
+        x = (uv[:, 0] % 1.0) * width - 0.5
+        y = ((1.0 - uv[:, 1]) % 1.0) * height - 0.5
+        x0, y0 = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+        fx, fy = x - x0, y - y0
+        x1, y1 = (x0 + 1) % width, (y0 + 1) % height
+        x0, y0 = x0 % width, y0 % height
+        top = alpha[y0, x0] * (1 - fx) + alpha[y0, x1] * fx
+        bottom = alpha[y1, x0] * (1 - fx) + alpha[y1, x1] * fx
+        return top * (1 - fy) + bottom * fy
+
+    def _vertex_rules(self, batch_index: int, part: _Part, corners: np.ndarray):
+        """Reproduce the vertex stage of the shaders listed in RULE_SHADERS."""
+        material = self.materials[self.batches[batch_index].material]
+        count = len(corners)
+        if material.shader == "Hoggy/Hat":
+            # The hat is removed where its texture is transparent at the vertex's on/off spot (second
+            # UV set), or when the texture of the hat that replaces it is painted at that hat's spot.
+            spots = part.uv1[corners] if part.uv1 is not None else np.zeros((count, 2))
+            painted = self.sample_alpha(material, "_MainTex", spots)
+            probe = material.vectors.get("_OverrideProbe", (0.5, 0.5, 0.0, 0.0))
+            replaced = self.sample_alpha(material, "_OverrideTex", np.array([probe[:2]]))[0]
+            hidden = (painted < 0.5) | (replaced >= 0.5)
+            # Vertex colour red marks parts whose transparent pixels are cut away (the badge).
+            cut = part.colours[corners, 0] if part.colours is not None else None
+            return hidden, cut
+        if material.shader == "Hoggy/Hair":
+            # The hair steps aside while either hat texture is painted at its on/off spot,
+            # unless the tint's alpha is raised (the "hide hat" expression does that).
+            probes = material.vectors.get("_HatProbes", (0.5, 0.5, 0.5, 0.5))
+            worn = max(self.sample_alpha(material, "_HatTex", np.array([probes[0:2]]))[0],
+                       self.sample_alpha(material, "_HatTex2", np.array([probes[2:4]]))[0])
+            if worn >= 0.5 and material.colour[3] < 0.5:
+                return np.ones(count, dtype=bool), None
+        return None, None
+
+    def _rule_parts(self) -> List[_Part]:
+        return [part for part in self.parts
+                if any(self.materials[self.batches[index].material].shader in RULE_SHADERS
+                       for index, _ in part.submeshes)]
+
+    def probe_keys(self) -> List[TexKey]:
+        """Textures that decide what is visible, on top of the ones that are drawn."""
+        keys: List[TexKey] = []
+        for material in self.materials:
+            if material.shader in RULE_SHADERS:
+                for key in material.slots.values():
+                    if key is not None and key not in keys:
+                        keys.append(key)
+        return keys
+
+    def refresh_visibility(self) -> List[int]:
+        """Re-run the vertex rules (a texture or a material value changed). Returns changed batches."""
+        changed: List[int] = []
+        for part in self._rule_parts():
+            part.pose(part.applied, self.batches, self._vertex_rules)
+            changed.extend(index for index, _ in part.submeshes)
+        if changed:
+            self.update_bounds()  # a hat appearing or the hair coming back changes the model's height
+        return changed
+
+    def update_bounds(self) -> None:
+        """Bounds of what is actually drawn: without vertices a shader removed or runtime-only screens."""
+        visible = [batch.vertices[:, :3] if batch.hidden is None else batch.vertices[~batch.hidden, :3]
+                   for batch in self.batches if self.materials[batch.material].mode != "hidden"]
+        visible = [positions for positions in visible if len(positions)] or [b.vertices[:, :3] for b in self.batches]
+        positions = np.concatenate(visible, axis=0)
+        finite = positions[np.isfinite(positions).all(axis=1)]
+        if len(finite):
+            self.bounds_min = finite.min(axis=0)
+            self.bounds_max = finite.max(axis=0)
+
+    def texture_changed(self, key: TexKey) -> List[int]:
+        """Call when a texture was replaced, removed or reverted. Returns the batches to re-upload."""
+        self._alpha_cache.pop(key, None)
+        return self.refresh_visibility() if key in self.probe_keys() else []
 
     def parts_for(self, relative_path: str) -> List[_Part]:
         wanted = relative_path.strip("/")
@@ -189,7 +329,7 @@ class Scene:
         for part in self.parts:
             weights = {c: max(0.0, min(100.0, w)) for c, w in targets[id(part)].items() if abs(w) > 1e-4}
             if weights != part.applied:
-                part.pose(weights, self.batches)
+                part.pose(weights, self.batches, self._vertex_rules)
                 changed.extend(index for index, _ in part.submeshes)
 
         # Material bindings: start from the stored values, then add each active clip's change.
@@ -197,12 +337,17 @@ class Scene:
             material = self.materials[index]
             material.colour, material.emission_colour = base.colour, base.emission_colour
             material.main_st, material.emission_st = base.main_st, base.emission_st
+            material.vectors = dict(base.vectors)
         for expression in wanted:
             for material_name, value_name, target, base_value in expression.materials:
                 delta = tuple(t - b for t, b in zip(target, base_value))
                 for material in self.materials:
                     if material.name == material_name:
                         _apply_material_delta(material, value_name, delta)
+        # A material value can flip a vertex rule (the hair tint's alpha, for one).
+        for index in self.refresh_visibility():
+            if index not in changed:
+                changed.append(index)
         return changed
 
     def texture_keys(self) -> List[TexKey]:
@@ -312,32 +457,60 @@ class _Hierarchy:
         return True
 
 
+def _shader_texture_defaults(material) -> Dict[str, str]:
+    """The default texture each slot of the material's shader declares ("white", "black", ...)."""
+    try:
+        properties = material.m_Shader.read().m_ParsedForm.m_PropInfo.m_Props
+    except Exception:
+        return {}
+    defaults: Dict[str, str] = {}
+    for prop in properties:
+        if int(getattr(prop, "m_Type", -1)) != 4:  # 4 = texture
+            continue
+        name = (getattr(getattr(prop, "m_DefTexture", None), "m_DefaultName", "") or "").strip().lower()
+        name = "gray" if name in ("", "grey") else name
+        defaults[str(prop.m_Name)] = name if name in DEFAULT_TEXTURE_ALPHA else "gray"
+    return defaults
+
+
 def _material_from(material, file_name: str, bundle: AvatarBundle) -> SceneMaterial:
     result = SceneMaterial(name=getattr(material, "m_Name", "") or "material", shader=shader_name(material))
     saved = material.m_SavedProperties
-    textures: Dict[str, Tuple[TexKey, Tuple[float, float, float, float]]] = {}
+    result.defaults = _shader_texture_defaults(material)
+    transforms: Dict[str, Tuple[float, float, float, float]] = {}
+    runtime_slots = set()  # slots fed by a render texture, which only has content while VSeeFace runs
     for slot, tex_env in _pairs(getattr(saved, "m_TexEnvs", None)):
+        slot = str(slot)
         pptr = getattr(tex_env, "m_Texture", None)
-        if not getattr(pptr, "m_PathID", 0) or getattr(pptr, "m_FileID", 0):
-            continue
-        key = (file_name, pptr.m_PathID)
-        if bundle.entry(key) is None:
-            continue
+        key = None
+        if getattr(pptr, "m_PathID", 0) and not getattr(pptr, "m_FileID", 0):
+            candidate = (file_name, pptr.m_PathID)
+            if bundle.entry(candidate) is not None:
+                key = candidate
+            else:
+                try:
+                    if pptr.deref().type.name != "Texture2D":
+                        runtime_slots.add(slot)
+                except Exception:
+                    pass  # points at an object that is not in the file: an empty slot
         scale, offset = getattr(tex_env, "m_Scale", None), getattr(tex_env, "m_Offset", None)
-        st = (getattr(scale, "x", 1.0), getattr(scale, "y", 1.0), getattr(offset, "x", 0.0), getattr(offset, "y", 0.0))
-        textures[str(slot)] = (key, st)
+        transforms[slot] = (getattr(scale, "x", 1.0), getattr(scale, "y", 1.0),
+                            getattr(offset, "x", 0.0), getattr(offset, "y", 0.0))
+        result.slots[slot] = key
     colours = {str(k): v for k, v in _pairs(getattr(saved, "m_Colors", None))}
     floats = {str(k): float(v) for k, v in _pairs(getattr(saved, "m_Floats", None))}
+    result.vectors = {name: (c.r, c.g, c.b, c.a) for name, c in colours.items()}
 
-    for slot in MAIN_TEXTURE_SLOTS:
-        if slot in textures:
-            result.main_tex, result.main_st = textures[slot]
-            break
-    else:
-        for slot, (key, st) in textures.items():
-            if not NOT_A_COLOUR_MAP.search(slot):
-                result.main_tex, result.main_st = key, st
-                break
+    # The slot that holds the base colour. Only when the shader has none of the usual names
+    # is another filled slot taken instead.
+    main_slot = next((slot for slot in MAIN_TEXTURE_SLOTS if slot in result.slots), None)
+    if main_slot is None:
+        main_slot = next((slot for slot, key in result.slots.items()
+                          if key is not None and not NOT_A_COLOUR_MAP.search(slot)), None)
+    if main_slot is not None:
+        result.main_tex = result.slots[main_slot]
+        result.main_st = transforms[main_slot]
+        result.main_default = result.defaults.get(main_slot, "white")
 
     for slot in MAIN_COLOUR_SLOTS:
         if slot in colours:
@@ -363,8 +536,9 @@ def _material_from(material, file_name: str, bundle: AvatarBundle) -> SceneMater
     if emits:
         result.emission_colour = emission_colour
         for slot in EMISSION_TEXTURE_SLOTS:
-            if slot in textures:
-                result.emission_tex, result.emission_st = textures[slot]
+            if slot in result.slots:
+                result.emission_tex, result.emission_st = result.slots[slot], transforms[slot]
+                result.emission_default = result.defaults.get(slot, "white")
                 break
 
     tags = {str(k): str(v) for k, v in _pairs(getattr(material, "stringTagMap", None))}
@@ -387,6 +561,8 @@ def _material_from(material, file_name: str, bundle: AvatarBundle) -> SceneMater
     elif queue >= 2450:
         result.mode = "cutout"
     result.cutoff = floats.get("_Cutoff", 0.5)
+    if main_slot in runtime_slots:
+        result.mode = "hidden"  # a screen for a render texture: nothing to show in a still preview
     return result
 
 
@@ -398,6 +574,8 @@ def _flat_normals(positions: np.ndarray) -> np.ndarray:
 
 def _apply_material_delta(material: SceneMaterial, value_name: str, delta: Tuple[float, ...]) -> None:
     delta = tuple(delta) + (0.0,) * (4 - len(delta))
+    if value_name in material.vectors:
+        material.vectors[value_name] = tuple(c + d for c, d in zip(material.vectors[value_name], delta))
     if value_name in MAIN_COLOUR_SLOTS:
         material.colour = tuple(max(0.0, c + d) for c, d in zip(material.colour, delta))
     elif value_name in EMISSION_COLOUR_SLOTS:
@@ -487,6 +665,7 @@ def _read_expressions(objects, scene: Scene) -> List[Expression]:
 
 def build_scene(bundle: AvatarBundle) -> Scene:
     scene = Scene()
+    scene.image_for = lambda key: bundle.render_image(bundle.entry(key))
     objects = list(bundle.env.objects)
     hierarchy = _Hierarchy(objects)
 
@@ -545,6 +724,14 @@ def build_scene(bundle: AvatarBundle) -> Scene:
             uvs = np.zeros((count, 2), dtype=np.float64)
             if handler.m_UV0 and len(handler.m_UV0) == count:
                 uvs = np.asarray(handler.m_UV0, dtype=np.float64)[:, :2]
+            uv1 = None
+            if handler.m_UV1 and len(handler.m_UV1) == count:
+                uv1 = np.asarray(handler.m_UV1, dtype=np.float64)[:, :2]
+            colours = None
+            if handler.m_Colors and len(handler.m_Colors) == count:
+                colours = np.asarray(handler.m_Colors, dtype=np.float64)
+                if colours.size and colours.max() > 1.5:  # stored as bytes
+                    colours = colours / 255.0
 
             own_world = hierarchy.world(hierarchy.transform_of_object.get(owner))
             bones = list(getattr(renderer, "m_Bones", None) or []) if type_name == "SkinnedMeshRenderer" else []
@@ -582,7 +769,8 @@ def build_scene(bundle: AvatarBundle) -> Scene:
                 for index, weight in enumerate(getattr(renderer, "m_BlendShapeWeights", None) or [])
                 if abs(float(weight)) > 1e-4
             }
-            part = _Part(label, hierarchy.path(owner), mesh, positions, normals, uvs, blended, own_world, default_weights)
+            part = _Part(label, hierarchy.path(owner), mesh, positions, normals, uvs, blended, own_world,
+                         default_weights, uv1, colours)
 
             materials = list(getattr(renderer, "m_Materials", None) or [])
             submeshes = list(getattr(mesh, "m_SubMeshes", None) or [])
@@ -599,10 +787,10 @@ def build_scene(bundle: AvatarBundle) -> Scene:
                 if index_array.size == 0 or index_array.max() >= count or index_array.min() < 0:
                     scene.warnings.append(f"Skipped a submesh of '{label}' with out-of-range indices.")
                     continue
-                scene.batches.append(DrawBatch(material_id, np.zeros((0, 8), np.float32), label))
+                scene.batches.append(DrawBatch(material_id, np.zeros((0, VERTEX_FLOATS), np.float32), label))
                 part.submeshes.append((len(scene.batches) - 1, index_array))
             if part.submeshes:
-                part.pose(default_weights, scene.batches)
+                part.pose(default_weights, scene.batches, scene._vertex_rules)
                 scene.parts.append(part)
         except Exception as exc:
             scene.warnings.append(f"Skipped '{label}': {exc}")
@@ -610,12 +798,9 @@ def build_scene(bundle: AvatarBundle) -> Scene:
     if not scene.batches:
         raise ValueError("No drawable meshes were found in this avatar.")
 
-    all_positions = np.concatenate([batch.vertices[:, :3] for batch in scene.batches], axis=0)
-    finite = all_positions[np.isfinite(all_positions).all(axis=1)]
-    scene.bounds_min = finite.min(axis=0)
-    scene.bounds_max = finite.max(axis=0)
+    scene.update_bounds()
     scene.head = _find_head(hierarchy, bone_keys, scene)
-    scene.base_materials = [replace(material) for material in scene.materials]
+    scene.base_materials = [replace(material, vectors=dict(material.vectors)) for material in scene.materials]
     try:
         scene.expressions = _read_expressions(objects, scene)
     except Exception as exc:

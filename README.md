@@ -41,7 +41,8 @@ File import is the safer route for textures that need transparency. Some editors
 
 - **Make blank (transparent black)** replaces a texture with a tiny empty one. Use it to switch off a glow (emission) map.
 - **Make blank (white)** is the equivalent for masks and tinted textures.
-- **Revert to original** discards the replacement.
+- **Remove from file** deletes the texture from the saved avatar. Every material slot, sprite or script field that pointed at it is left empty, so the model sees the texture as missing. The card is marked REMOVED until you save, and Revert brings it back.
+- **Revert to original** discards the replacement or the removal.
 - **Export as PNG…** saves a single texture.
 
 ## 3D preview and thumbnail
@@ -77,6 +78,24 @@ Nothing is tied to particular texture names. For any avatar the tool:
 
 When a texture is replaced, its format (DXT1, DXT5, BC7, RGBA32 and so on) is kept and the full mipmap chain is rebuilt. Formats that cannot be encoded are written as uncompressed RGBA.
 
+### Removing a texture
+
+Use this when the model is built to cope with a texture not being there. What an empty slot looks like depends on the shader: each slot has a default texture declared by its shader, and that default is used when nothing is assigned. Unity's Standard and VRM/MToon shaders default to white, so an empty base colour slot shows the material's tint on its own, and an empty emission slot on a material with emission switched on makes the whole material glow (use **Make blank (transparent black)** to switch a glow off instead). A custom shader can declare a transparent default and react to it, which is how the Hoggy hat shaders work (see below).
+
+The 3D preview reads each shader's declared defaults from the file and draws empty slots accordingly.
+
+### Hats and hair (Hoggy shaders)
+
+The `Hoggy/Hat` and `Hoggy/Hair` shaders decide in their vertex stage what is visible:
+
+- a hat is drawn only if its texture is painted (alpha of 0.5 or more) at the hat's on/off spot, and it steps aside when the texture of the hat that replaces it is painted;
+- the hair is removed while either hat texture is painted, unless the "hide hat" expression raises the hair tint's alpha;
+- parts marked with red vertex colour (the ushanka badge) have their transparent pixels cut away.
+
+A compiled shader cannot be run outside Unity, so the preview reproduces these rules itself. Replacing, blanking, removing or reverting a hat texture updates the preview straight away: remove the ushanka texture and the cap appears, remove both and the hair comes back. A missing texture, a transparent one and a pointer to an object that is no longer in the file all count as "not painted".
+
+Other custom shaders are drawn as a plain lit, textured surface. The texture report marks them, so you know when the preview may differ from VSeeFace.
+
 ## Save options
 
 - **Keep original texture sizes** (on by default) resizes each imported image to the size of the texture it replaces. Untick it to keep the resolution of the imported image, for example to move a 2048 texture up to 4096.
@@ -98,4 +117,4 @@ After saving, the tool re-opens the new file and checks that every texture decod
 
 - Only 2D textures can be edited. Cubemaps and texture arrays are listed but left alone.
 - An avatar without a thumbnail texture cannot be given one.
-- Replaced textures leave their old data in the file, so an uncompressed save is somewhat larger than the source.
+- Replaced and removed textures leave their old pixel data in the file, so removing a texture does not make an uncompressed save much smaller.

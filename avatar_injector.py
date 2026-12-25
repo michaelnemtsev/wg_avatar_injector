@@ -19,12 +19,13 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from gl_render import PreviewWidget, pil_to_qimage, portrait_camera, qimage_to_pil, render_offscreen
 from vsf_bundle import IMAGE_EXTENSIONS, AvatarBundle, TexKey, TextureEntry
-from vsf_scene import Scene, build_scene
+from vsf_scene import KNOWN_SHADER_PREFIXES, RULE_SHADERS, Scene, build_scene
 
 APP_NAME = "WG Avatar Injector"
 CARD_IMAGE = 208
 ACCENT = "#4c9aff"
 MODIFIED = "#f0a030"
+REMOVED = "#e8695f"
 
 STYLE = f"""
 QWidget {{ font-size: 10pt; }}
@@ -52,7 +53,7 @@ def is_image_file(path: str) -> bool:
 
 
 def card_pixmap(image: Optional[Image.Image], size: int, ratio: float, badge: str = "",
-                error: str = "") -> QtGui.QPixmap:
+                error: str = "", badge_colour: str = "") -> QtGui.QPixmap:
     """Texture preview on a checkerboard, so transparency is visible."""
     pixels = int(size * ratio)
     pixmap = QtGui.QPixmap(pixels, pixels)
@@ -83,7 +84,7 @@ def card_pixmap(image: Optional[Image.Image], size: int, ratio: float, badge: st
         metrics = QtGui.QFontMetrics(font)
         rect = QtCore.QRectF(6, 6, metrics.horizontalAdvance(badge) + 14, metrics.height() + 6)
         painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor(MODIFIED))
+        painter.setBrush(QtGui.QColor(badge_colour or MODIFIED))
         painter.drawRoundedRect(rect, 4, 4)
         painter.setPen(QtGui.QColor(30, 22, 8))
         painter.drawText(rect, QtCore.Qt.AlignCenter, badge)
@@ -222,6 +223,7 @@ class TextureCard(QtWidgets.QFrame):
     def _build_menu(self) -> QtWidgets.QMenu:
         window, entry = self.window, self.entry
         menu = QtWidgets.QMenu(self)
+        menu.setToolTipsVisible(True)
         menu.addAction("Copy image", lambda: window.copy_texture(entry))
         menu.addAction("Paste from clipboard", lambda: window.paste_texture(entry))
         menu.addAction("Import file…", lambda: window.import_texture(entry))
@@ -235,6 +237,9 @@ class TextureCard(QtWidgets.QFrame):
         menu.addSeparator()
         menu.addAction("Make blank (transparent black)", lambda: window.blank_texture(entry, white=False))
         menu.addAction("Make blank (white)", lambda: window.blank_texture(entry, white=True))
+        self.remove_action = menu.addAction("Remove from file", lambda: window.remove_texture(entry))
+        self.remove_action.setToolTip("Delete this texture from the saved avatar and leave the slots that used it empty")
+        menu.addSeparator()
         self.revert_action = menu.addAction("Revert to original", lambda: window.revert_texture(entry))
         return menu
 
@@ -242,8 +247,9 @@ class TextureCard(QtWidgets.QFrame):
         entry = self.entry
         preview = self.window.bundle.current_preview(entry) if self.window.bundle else None
         ratio = self.devicePixelRatioF()
-        self.image.setPixmap(card_pixmap(preview, CARD_IMAGE, ratio, "REPLACED" if entry.modified else "",
-                                         entry.decode_error))
+        badge = "REMOVED" if entry.removed else ("REPLACED" if entry.modified else "")
+        self.image.setPixmap(card_pixmap(preview, CARD_IMAGE, ratio, badge, entry.decode_error,
+                                         REMOVED if entry.removed else MODIFIED))
         self.name.setFull(entry.name)
         if entry.modified and entry.override is not None and entry.override.size != (entry.width, entry.height):
             size = f"{entry.override.width}×{entry.override.height} (was {entry.width}×{entry.height})"
@@ -251,9 +257,13 @@ class TextureCard(QtWidgets.QFrame):
         else:
             self.info.setFull(entry.info_line)
         self.role.setFull(entry.role_summary)
-        self.state.setFull(f"Replaced with: {entry.override_label}" if entry.modified else "")
+        if entry.removed:
+            self.state.setFull("Will be removed when you save")
+        else:
+            self.state.setFull(f"Replaced with: {entry.override_label}" if entry.modified else "")
         self.state.setVisible(True)
         self.revert_action.setEnabled(entry.modified)
+        self.remove_action.setEnabled(not entry.removed)
         tooltip = entry.usage_details() + "\n\nClick the image to copy it to the clipboard."
         self.image.setToolTip(tooltip)
         self.name.setToolTip(tooltip)
@@ -493,7 +503,13 @@ class MainWindow(QtWidgets.QMainWindow):
             changed = len(self.bundle.modified_entries)
             text = self.bundle.summary()
             if changed:
-                text += f"   |   {changed} replaced"
+                removed = sum(1 for e in self.bundle.modified_entries if e.removed)
+                parts = []
+                if changed > removed:
+                    parts.append(f"{changed - removed} replaced")
+                if removed:
+                    parts.append(f"{removed} to remove")
+                text += "   |   " + ", ".join(parts)
             self.summary_label.setText(text)
         else:
             self.summary_label.setText("")
@@ -510,7 +526,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.dirty or self.bundle is None or not self.bundle.modified_entries:
             return True
         answer = QtWidgets.QMessageBox.question(
-            self, APP_NAME, "You have replaced textures that are not saved yet. Discard them?",
+            self, APP_NAME, "You have texture changes that are not saved yet. Discard them?",
             QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Cancel)
         return answer == QtWidgets.QMessageBox.Discard
 
@@ -657,7 +673,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if entry is None:
             return
         try:
-            self.preview.set_texture(key, self.bundle.current_image(entry))
+            self.preview.set_texture(key, self.bundle.render_image(entry))
         except Exception:
             self.preview.set_texture(key, None)
 
@@ -683,15 +699,21 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.paste_texture(entry)
 
-    def _changed(self, entry: TextureEntry, message: str) -> None:
+    def _changed(self, entry: TextureEntry, message: str, timeout: int = 6000) -> None:
         self.dirty = True
         card = self.cards.get(entry.key)
         if card is not None:
             card.refresh()
-        if self.scene is not None and entry.key in self.scene.texture_keys():
-            self._push_preview_texture(entry.key)
+        if self.scene is not None:
+            if entry.key in self.scene.texture_keys():
+                self._push_preview_texture(entry.key)
+            # Some shaders show or hide geometry depending on a texture (hats, hair under a hat).
+            try:
+                self.preview.refresh_batches(self.scene.texture_changed(entry.key))
+            except Exception:
+                traceback.print_exc()
         self._update_state()
-        self.notify(message)
+        self.notify(message, timeout)
 
     def copy_texture(self, entry: TextureEntry) -> None:
         try:
@@ -747,6 +769,15 @@ class MainWindow(QtWidgets.QMainWindow):
     def blank_texture(self, entry: TextureEntry, white: bool) -> None:
         self.bundle.set_blank(entry, white)
         self._changed(entry, f"'{entry.name}' will be saved as a blank texture.")
+
+    def remove_texture(self, entry: TextureEntry) -> None:
+        self.bundle.set_removed(entry)
+        slots = sum(1 for usage in entry.usages if usage.kind == "material")
+        where = f"{slots} material slot(s) that use it" if slots else "anything that points at it"
+        message = f"'{entry.name}' will be removed from the saved file and {where} left empty."
+        if any(usage.kind == "material" and "emissi" in usage.slot.lower() for usage in entry.usages):
+            message += " Note: on most shaders an empty emission slot makes the whole material glow."
+        self._changed(entry, message + " Use More > Revert to original to undo.", timeout=15000)
 
     def revert_texture(self, entry: TextureEntry) -> None:
         self.bundle.clear_override(entry)
@@ -891,7 +922,7 @@ class MainWindow(QtWidgets.QMainWindow):
         size = max(512, min(2048, max(entry.width, entry.height) or 1024))
         camera = self.preview.camera.copy() if from_view else portrait_camera(self.scene)
         background = None if entry.supports_alpha else (43, 43, 43)
-        return render_offscreen(self.scene, lambda key: self.bundle.current_image(self.bundle.entry(key)),
+        return render_offscreen(self.scene, lambda key: self.bundle.render_image(self.bundle.entry(key)),
                                 camera, size, size, background)
 
     def render_thumbnail(self, from_view: bool, automatic: bool = False) -> bool:
@@ -920,8 +951,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if entry.modified and entry.override_kind != "render-auto":
             return  # the user chose this thumbnail
-        skin_changed = any(e.modified for e in self.bundle.textures if e.key != entry.key
-                           and e.key in self.scene.texture_keys())
+        look_keys = set(self.scene.texture_keys()) | set(self.scene.probe_keys())
+        skin_changed = any(e.modified for e in self.bundle.textures if e.key != entry.key and e.key in look_keys)
         if self.auto_thumb.isChecked() and skin_changed:
             self.render_thumbnail(from_view=False, automatic=True)
         elif entry.override_kind == "render-auto":
@@ -983,7 +1014,15 @@ class MainWindow(QtWidgets.QMainWindow):
             text += f"\n\n3D PREVIEW\n  {self.scene.triangle_count:,} triangles in {len(self.scene.batches)} draw batches"
             for material in self.scene.materials:
                 glow = ", emission on" if max(material.emission_colour) > 0 else ""
-                text += f"\n  material '{material.name}': {material.mode}{glow}"
+                shader = material.shader or "unknown shader"
+                note = ""
+                if material.shader in RULE_SHADERS:
+                    note = ", shows or hides geometry depending on its textures (reproduced in the preview)"
+                elif material.shader and not material.shader.startswith(KNOWN_SHADER_PREFIXES):
+                    note = ", custom shader: drawn as a plain textured surface, special effects are not reproduced"
+                if material.mode == "hidden":
+                    note += ", fed by a render texture: not drawn"
+                text += f"\n  material '{material.name}' [{shader}]: {material.mode}{glow}{note}"
             for warning in self.scene.warnings:
                 text += f"\n  ! {warning}"
             if self.scene.expressions:

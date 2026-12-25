@@ -16,7 +16,7 @@ from PIL import Image
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from vsf_bundle import TexKey
-from vsf_scene import Scene
+from vsf_scene import VERTEX_FLOATS, Scene
 
 GL_TRIANGLES = 0x0004
 GL_DEPTH_TEST = 0x0B71
@@ -38,13 +38,16 @@ VERTEX_SHADER = """
 attribute vec3 a_pos;
 attribute vec3 a_nrm;
 attribute vec2 a_uv;
+attribute float a_cut;
 uniform mat4 u_mvp;
 uniform mat4 u_view;
 varying vec3 v_nrm;
 varying vec3 v_vpos;
 varying vec2 v_uv;
+varying float v_cut;
 void main() {
     v_uv = a_uv;
+    v_cut = a_cut;
     v_nrm = mat3(u_view) * a_nrm;
     v_vpos = (u_view * vec4(a_pos, 1.0)).xyz;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
@@ -64,8 +67,12 @@ uniform float u_opaque;
 varying vec3 v_nrm;
 varying vec3 v_vpos;
 varying vec2 v_uv;
+varying float v_cut;
 void main() {
-    vec4 base = texture2D(u_main, v_uv * u_main_st.xy + u_main_st.zw) * u_color;
+    vec4 texel = texture2D(u_main, v_uv * u_main_st.xy + u_main_st.zw);
+    // Per-vertex cut-out: where v_cut is 1 the transparent pixels of the texture are dropped.
+    if (texel.a < 0.5 * v_cut) discard;
+    vec4 base = texel * u_color;
     if (u_cutoff >= 0.0 && base.a < u_cutoff) discard;
     vec3 n = normalize(v_nrm);
     vec3 v = normalize(-v_vpos);
@@ -202,7 +209,14 @@ class GLRenderer:
         self._buffers: List[QtGui.QOpenGLBuffer] = []
         self._counts: List[int] = []
         self._textures: Dict[TexKey, QtGui.QOpenGLTexture] = {}
-        self._white = self._make_texture(Image.new("RGBA", (1, 1), (255, 255, 255, 255)))
+        # Unity's built-in default textures, shown where a material slot is empty.
+        self._defaults = {
+            name: self._make_texture(Image.new("RGBA", (1, 1), colour))
+            for name, colour in (("white", (255, 255, 255, 255)), ("black", (0, 0, 0, 0)),
+                                 ("gray", (128, 128, 128, 128)), ("bump", (128, 128, 255, 128)),
+                                 ("red", (255, 0, 0, 0)))
+        }
+        self._white = self._defaults["white"]
 
     @staticmethod
     def _make_texture(image: Image.Image) -> QtGui.QOpenGLTexture:
@@ -260,7 +274,8 @@ class GLRenderer:
     def release(self) -> None:
         self.set_scene(None)
         self.clear_textures()
-        self._white.destroy()
+        for texture in self._defaults.values():
+            texture.destroy()
 
     def render(self, width: int, height: int, camera: OrbitCamera, clear=(0.0, 0.0, 0.0, 0.0)) -> None:
         gl = self.gl
@@ -283,15 +298,22 @@ class GLRenderer:
         program.setUniformValue("u_view", _qmatrix(view))
         program.setUniformValue("u_main", 0)
         program.setUniformValue("u_emis", 1)
-        locations = [program.attributeLocation(name) for name in ("a_pos", "a_nrm", "a_uv")]
+        locations = [program.attributeLocation(name) for name in ("a_pos", "a_nrm", "a_uv", "a_cut")]
 
         def draw(transparent: bool) -> None:
             for index, batch in enumerate(self.scene.batches):
                 material = self.scene.materials[batch.material]
-                if (material.mode == "transparent") != transparent:
+                if material.mode == "hidden" or (material.mode == "transparent") != transparent:
                     continue
-                main = self._textures.get(material.main_tex, self._white) if material.main_tex else self._white
-                emission = self._textures.get(material.emission_tex, self._white) if material.emission_tex else self._white
+                if not self._counts[index]:
+                    continue
+                # An empty slot shows the default texture its shader declares, as in Unity.
+                main = self._textures.get(material.main_tex) if material.main_tex else None
+                if main is None:
+                    main = self._defaults.get(material.main_default, self._white)
+                emission = self._textures.get(material.emission_tex) if material.emission_tex else None
+                if emission is None:
+                    emission = self._defaults.get(material.emission_default, self._white)
                 main.bind(0)
                 emission.bind(1)
                 program.setUniformValue("u_main_st", QtGui.QVector4D(*material.main_st))
@@ -302,10 +324,10 @@ class GLRenderer:
                 program.setUniformValue("u_opaque", 0.0 if transparent else 1.0)
                 buffer = self._buffers[index]
                 buffer.bind()
-                for location, offset, size in zip(locations, (0, 12, 24), (3, 3, 2)):
+                for location, offset, size in zip(locations, (0, 12, 24, 32), (3, 3, 2, 1)):
                     if location >= 0:
                         program.enableAttributeArray(location)
-                        program.setAttributeBuffer(location, GL_FLOAT, offset, size, 32)
+                        program.setAttributeBuffer(location, GL_FLOAT, offset, size, VERTEX_FLOATS * 4)
                 gl.glDrawArrays(GL_TRIANGLES, 0, self._counts[index])
                 buffer.release()
 
