@@ -39,10 +39,9 @@ File import is the safer route for textures that need transparency. Some editors
 
 ### Other card actions (More menu)
 
-- **Make blank (transparent black)** replaces a texture with a tiny empty one. Use it to switch off a glow (emission) map.
-- **Make blank (white)** is the equivalent for masks and tinted textures.
-- **Remove from file** deletes the texture from the saved avatar. Every material slot, sprite or script field that pointed at it is left empty, so the model sees the texture as missing. The card is marked REMOVED until you save, and Revert brings it back.
-- **Revert to original** discards the replacement or the removal.
+- **Make transparent** keeps the texture in the file but saves it as a tiny, fully transparent image. Use it for a part you do not want to see (a hat, for example) or to switch off a glow (emission) map. The card is marked TRANSPARENT until you revert it.
+- **Make blank (white)** replaces a texture with a tiny plain white one, which suits masks and tinted textures.
+- **Revert to original** discards the replacement.
 - **Export as PNG…** saves a single texture.
 
 ## 3D preview and thumbnail
@@ -78,21 +77,24 @@ Nothing is tied to particular texture names. For any avatar the tool:
 
 When a texture is replaced, its format (DXT1, DXT5, BC7, RGBA32 and so on) is kept and the full mipmap chain is rebuilt. Formats that cannot be encoded are written as uncompressed RGBA.
 
-### Removing a texture
+### Making a texture transparent
 
-Use this when the model is built to cope with a texture not being there. What an empty slot looks like depends on the shader: each slot has a default texture declared by its shader, and that default is used when nothing is assigned. Unity's Standard and VRM/MToon shaders default to white, so an empty base colour slot shows the material's tint on its own, and an empty emission slot on a material with emission switched on makes the whole material glow (use **Make blank (transparent black)** to switch a glow off instead). A custom shader can declare a transparent default and react to it, which is how the Hoggy hat shaders work (see below).
+Some models decide what to draw from the texture itself: a part is only rendered while its texture has something painted on it. To hide such a part, the texture has to stay in the file and be empty. Deleting it would leave the slot without a texture, and what the model shows then depends on the shader's default for that slot.
 
-The 3D preview reads each shader's declared defaults from the file and draws empty slots accordingly.
+**Make transparent** does this. The texture object, its name and every material slot that points at it are left as they are. Only the pixels change, to a 4×4 image with an alpha of zero everywhere. A texture stored in a format without an alpha channel (DXT1, for instance) is written as DXT5 so the transparency is really in the file; the card shows the new format. After saving, the tool re-opens the file and checks that each of these textures decodes with no opaque pixels.
+
+The original image is not kept in the saved file. To bring a part back later, open that file and import or paste a painted texture onto the same card, or start again from the original avatar.
 
 ### Hats and hair (Hoggy shaders)
 
 The `Hoggy/Hat` and `Hoggy/Hair` shaders decide in their vertex stage what is visible:
 
-- a hat is drawn only if its texture is painted (alpha of 0.5 or more) at the hat's on/off spot, and it steps aside when the texture of the hat that replaces it is painted;
-- the hair is removed while either hat texture is painted, unless the "hide hat" expression raises the hair tint's alpha;
-- parts marked with red vertex colour (the ushanka badge) have their transparent pixels cut away.
+- the cap is drawn only if its texture is painted (alpha of 0.5 or more) at the cap's on/off spot;
+- the hair is removed while the cap texture is painted at that spot.
 
-A compiled shader cannot be run outside Unity, so the preview reproduces these rules itself. Replacing, blanking, removing or reverting a hat texture updates the preview straight away: remove the ushanka texture and the cap appears, remove both and the hair comes back. A missing texture, a transparent one and a pointer to an object that is no longer in the file all count as "not painted".
+A compiled shader cannot be run outside Unity, so the preview reproduces these rules itself. Replacing or reverting the cap texture updates the preview straight away, and so does **Make transparent**: the cap disappears and the hair comes back. A transparent texture, an empty slot and a pointer to an object that is no longer in the file all count as "not painted".
+
+These shaders have changed between exports. An earlier version had a second hat (the ushanka) that replaced the cap, a badge cut-out driven by vertex colour, and a "hide hat" expression that kept the hair through the tint's alpha. The preview applies each test only when the shader inside the loaded file declares the property that test uses, so files from both versions preview correctly. A change to the shader logic that keeps the same property names cannot be detected this way; if the preview and VSeeFace disagree after a shader edit, the rules in `vsf_scene.py` (`_vertex_rules`) need the same edit.
 
 Other custom shaders are drawn as a plain lit, textured surface. The texture report marks them, so you know when the preview may differ from VSeeFace.
 
@@ -117,4 +119,4 @@ After saving, the tool re-opens the new file and checks that every texture decod
 
 - Only 2D textures can be edited. Cubemaps and texture arrays are listed but left alone.
 - An avatar without a thumbnail texture cannot be given one.
-- Replaced and removed textures leave their old pixel data in the file, so removing a texture does not make an uncompressed save much smaller.
+- Replaced textures leave their old pixel data in the file, so making a texture transparent does not make an uncompressed save much smaller.

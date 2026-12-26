@@ -25,7 +25,6 @@ APP_NAME = "WG Avatar Injector"
 CARD_IMAGE = 208
 ACCENT = "#4c9aff"
 MODIFIED = "#f0a030"
-REMOVED = "#e8695f"
 
 STYLE = f"""
 QWidget {{ font-size: 10pt; }}
@@ -235,10 +234,10 @@ class TextureCard(QtWidgets.QFrame):
             menu.addAction("Render from 3D model (portrait)", lambda: window.render_thumbnail(from_view=False))
             menu.addAction("Render from current 3D view", lambda: window.render_thumbnail(from_view=True))
         menu.addSeparator()
-        menu.addAction("Make blank (transparent black)", lambda: window.blank_texture(entry, white=False))
+        transparent = menu.addAction("Make transparent", lambda: window.make_transparent(entry))
+        transparent.setToolTip("Keep the texture in the file but empty it. Parts that only render while it is\n"
+                               "painted (a hat, for one) disappear, and a glow map switches off.")
         menu.addAction("Make blank (white)", lambda: window.blank_texture(entry, white=True))
-        self.remove_action = menu.addAction("Remove from file", lambda: window.remove_texture(entry))
-        self.remove_action.setToolTip("Delete this texture from the saved avatar and leave the slots that used it empty")
         menu.addSeparator()
         self.revert_action = menu.addAction("Revert to original", lambda: window.revert_texture(entry))
         return menu
@@ -247,23 +246,22 @@ class TextureCard(QtWidgets.QFrame):
         entry = self.entry
         preview = self.window.bundle.current_preview(entry) if self.window.bundle else None
         ratio = self.devicePixelRatioF()
-        badge = "REMOVED" if entry.removed else ("REPLACED" if entry.modified else "")
-        self.image.setPixmap(card_pixmap(preview, CARD_IMAGE, ratio, badge, entry.decode_error,
-                                         REMOVED if entry.removed else MODIFIED))
+        badge = "TRANSPARENT" if entry.transparent else ("REPLACED" if entry.modified else "")
+        self.image.setPixmap(card_pixmap(preview, CARD_IMAGE, ratio, badge, entry.decode_error))
         self.name.setFull(entry.name)
-        if entry.modified and entry.override is not None and entry.override.size != (entry.width, entry.height):
+        if entry.modified and (entry.override.size != (entry.width, entry.height)
+                               or entry.saved_format_name != entry.format_name):
             size = f"{entry.override.width}×{entry.override.height} (was {entry.width}×{entry.height})"
-            self.info.setFull(f"{size} · {entry.format_name}")
+            self.info.setFull(f"{size} · {entry.saved_format_name}")
         else:
             self.info.setFull(entry.info_line)
         self.role.setFull(entry.role_summary)
-        if entry.removed:
-            self.state.setFull("Will be removed when you save")
+        if entry.transparent:
+            self.state.setFull("Kept in the file, saved fully transparent")
         else:
             self.state.setFull(f"Replaced with: {entry.override_label}" if entry.modified else "")
         self.state.setVisible(True)
         self.revert_action.setEnabled(entry.modified)
-        self.remove_action.setEnabled(not entry.removed)
         tooltip = entry.usage_details() + "\n\nClick the image to copy it to the clipboard."
         self.image.setToolTip(tooltip)
         self.name.setToolTip(tooltip)
@@ -503,12 +501,12 @@ class MainWindow(QtWidgets.QMainWindow):
             changed = len(self.bundle.modified_entries)
             text = self.bundle.summary()
             if changed:
-                removed = sum(1 for e in self.bundle.modified_entries if e.removed)
+                hidden = sum(1 for e in self.bundle.modified_entries if e.transparent)
                 parts = []
-                if changed > removed:
-                    parts.append(f"{changed - removed} replaced")
-                if removed:
-                    parts.append(f"{removed} to remove")
+                if changed > hidden:
+                    parts.append(f"{changed - hidden} replaced")
+                if hidden:
+                    parts.append(f"{hidden} made transparent")
                 text += "   |   " + ", ".join(parts)
             self.summary_label.setText(text)
         else:
@@ -766,18 +764,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.settings.setValue("image_dir", os.path.dirname(path))
             self.apply_file(entry, path)
 
-    def blank_texture(self, entry: TextureEntry, white: bool) -> None:
-        self.bundle.set_blank(entry, white)
-        self._changed(entry, f"'{entry.name}' will be saved as a blank texture.")
+    def make_transparent(self, entry: TextureEntry) -> None:
+        self.bundle.set_transparent(entry)
+        message = f"'{entry.name}' stays in the file and will be saved fully transparent."
+        if entry.saved_format_name != entry.format_name:
+            message += f" Its format changes from {entry.format_name} to {entry.saved_format_name}, which can store transparency."
+        self._changed(entry, message + " Use More > Revert to original to undo.", timeout=12000)
 
-    def remove_texture(self, entry: TextureEntry) -> None:
-        self.bundle.set_removed(entry)
-        slots = sum(1 for usage in entry.usages if usage.kind == "material")
-        where = f"{slots} material slot(s) that use it" if slots else "anything that points at it"
-        message = f"'{entry.name}' will be removed from the saved file and {where} left empty."
-        if any(usage.kind == "material" and "emissi" in usage.slot.lower() for usage in entry.usages):
-            message += " Note: on most shaders an empty emission slot makes the whole material glow."
-        self._changed(entry, message + " Use More > Revert to original to undo.", timeout=15000)
+    def blank_texture(self, entry: TextureEntry, white: bool) -> None:
+        if not white:
+            self.make_transparent(entry)
+            return
+        self.bundle.set_blank(entry, white=True)
+        self._changed(entry, f"'{entry.name}' will be saved as a blank white texture.")
 
     def revert_texture(self, entry: TextureEntry) -> None:
         self.bundle.clear_override(entry)

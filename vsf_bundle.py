@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import re
-import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -22,6 +21,9 @@ from UnityPy.export import Texture2DConverter
 Image.MAX_IMAGE_PIXELS = None  # avatar textures can legitimately be 8K
 
 TexKey = Tuple[str, int]  # (serialized file name, path id)
+
+# Used for a texture that is made transparent but whose own format cannot store alpha.
+TRANSPARENT_FALLBACK_FORMAT = TextureFormat.DXT5
 
 PREVIEW_SIZE = 512
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tga", ".tif", ".tiff", ".webp", ".gif")
@@ -106,8 +108,7 @@ class TextureEntry:
     decode_error: str = ""
     override: Optional[Image.Image] = None
     override_label: str = ""
-    override_kind: str = ""  # "file" | "clipboard" | "blank" | "render" | "render-auto" | "removed"
-    removed: bool = False  # delete the texture from the saved file and empty every slot that used it
+    override_kind: str = ""  # "file" | "clipboard" | "transparent" | "blank" | "render" | "render-auto"
 
     @property
     def supports_alpha(self) -> bool:
@@ -123,7 +124,19 @@ class TextureEntry:
 
     @property
     def modified(self) -> bool:
-        return self.override is not None or self.removed
+        return self.override is not None
+
+    @property
+    def transparent(self) -> bool:
+        return self.override is not None and self.override_kind == "transparent"
+
+    @property
+    def saved_format_name(self) -> str:
+        """Format the texture will have in the saved file. A texture made transparent needs an
+        alpha channel, so one stored without alpha (DXT1, RGB24, ...) is written as DXT5."""
+        if self.transparent and not self.supports_alpha:
+            return TRANSPARENT_FALLBACK_FORMAT.name
+        return self.format_name
 
     @property
     def role_summary(self) -> str:
@@ -393,16 +406,13 @@ class AvatarBundle:
             entry.decode_error = f"Could not decode ({entry.format_name}): {exc}"
 
     def render_image(self, entry: Optional[TextureEntry]) -> Optional[Image.Image]:
-        """What the 3D preview should draw for this texture. None means the slot is empty,
-        which a shader shows as plain white, the same as Unity does for a missing texture."""
-        if entry is None or entry.removed:
+        """What the 3D preview should draw for this texture. None means there is no such
+        texture in the file, and the shader's default for that slot is shown instead."""
+        if entry is None:
             return None
         return self.current_image(entry)
 
     def current_preview(self, entry: TextureEntry) -> Optional[Image.Image]:
-        if entry.removed and entry.preview is not None:
-            faded = entry.preview.convert("RGBA")
-            return Image.blend(faded, Image.new("RGBA", faded.size, (40, 42, 48, 255)), 0.72)
         if entry.override is None:
             return entry.preview
         image = entry.override.copy()
@@ -429,29 +439,31 @@ class AvatarBundle:
         entry.override = image
         entry.override_label = label
         entry.override_kind = kind
-        entry.removed = False
+
+    def set_transparent(self, entry: TextureEntry) -> None:
+        """Keep the texture in the file but empty it: a tiny, fully transparent image.
+
+        Parts that are only drawn while their texture is painted (a hat, for one) disappear,
+        and a glow map switches off. The texture object and everything pointing at it stay,
+        so a real image can be put back later.
+        """
+        entry.override = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+        entry.override_label = "Transparent"
+        entry.override_kind = "transparent"
 
     def set_blank(self, entry: TextureEntry, white: bool = False) -> None:
-        """Replace with a tiny flat texture (black/transparent switches a glow map off)."""
-        colour = (255, 255, 255, 255) if white else (0, 0, 0, 0)
-        entry.override = Image.new("RGBA", (4, 4), colour)
-        entry.override_label = "Blank (white)" if white else "Blank (transparent black)"
+        """Replace with a tiny flat texture: opaque white, or fully transparent."""
+        if not white:
+            self.set_transparent(entry)
+            return
+        entry.override = Image.new("RGBA", (4, 4), (255, 255, 255, 255))
+        entry.override_label = "Blank (white)"
         entry.override_kind = "blank"
-        entry.removed = False
-
-    def set_removed(self, entry: TextureEntry) -> None:
-        """Take the texture out of the saved file. Every material slot, sprite or script field
-        that pointed at it is left empty, so the model sees the texture as missing."""
-        entry.override = None
-        entry.override_label = "Removed from the file"
-        entry.override_kind = "removed"
-        entry.removed = True
 
     def clear_override(self, entry: TextureEntry) -> None:
         entry.override = None
         entry.override_label = ""
         entry.override_kind = ""
-        entry.removed = False
 
     def set_override_from_file(self, entry: TextureEntry, file_path: str, keep_size: bool = True) -> None:
         with Image.open(file_path) as source:
@@ -499,24 +511,15 @@ class AvatarBundle:
         readers = {(o.assets_file.name, o.path_id): o for o in env.objects if o.type.name == "Texture2D"}
 
         modified = self.modified_entries
-        replaced = [entry for entry in modified if not entry.removed]
-        removed = [entry for entry in modified if entry.removed]
-        for index, entry in enumerate(replaced, 1):
-            tell(f"Encoding {entry.name} ({index}/{len(replaced)})…")
+        for index, entry in enumerate(modified, 1):
+            tell(f"Encoding {entry.name} ({index}/{len(modified)})…")
             reader = readers.get(entry.key)
             if reader is None:
                 raise RuntimeError(f"Texture '{entry.name}' is no longer in the source file.")
             data = reader.read()
-            write_texture(data, entry.override)
+            needs_alpha = entry.transparent and not entry.supports_alpha
+            write_texture(data, entry.override, TRANSPARENT_FALLBACK_FORMAT if needs_alpha else None)
             data.save()
-
-        notes: List[str] = []
-        if removed:
-            tell(f"Removing {len(removed)} texture(s)…")
-            for entry in removed:
-                if entry.key not in readers:
-                    raise RuntimeError(f"Texture '{entry.name}' is no longer in the source file.")
-            notes = remove_textures(env, [entry.key for entry in removed])
 
         tell("Packing the bundle…")
         bundle_file = env.file
@@ -532,12 +535,16 @@ class AvatarBundle:
         os.replace(temp_path, out_path)
 
         tell("Verifying the saved file…")
-        problems = notes + self._verify(out_path, modified)
+        problems = self._verify(out_path, modified)
         size_mb = os.path.getsize(out_path) / (1024 * 1024)
-        changes = f"{len(replaced)} replaced"
-        if removed:
-            changes += f" and {len(removed)} removed"
-        report = f"Saved {os.path.basename(out_path)} ({size_mb:.1f} MB) with {changes} texture(s)."
+        hidden = sum(1 for entry in modified if entry.transparent)
+        parts = []
+        if len(modified) > hidden:
+            parts.append(f"{len(modified) - hidden} texture(s) replaced")
+        if hidden:
+            parts.append(f"{hidden} texture(s) made transparent")
+        changes = " and ".join(parts) if parts else "no texture changes"
+        report = f"Saved {os.path.basename(out_path)} ({size_mb:.1f} MB) with {changes}."
         if problems:
             report += "\nVerification problems:\n" + "\n".join(f"  - {p}" for p in problems)
         else:
@@ -551,16 +558,9 @@ class AvatarBundle:
             readers = {(o.assets_file.name, o.path_id): o for o in env.objects if o.type.name == "Texture2D"}
         except Exception as exc:
             return [f"The saved file could not be re-opened: {exc}"]
-        removed_keys = {entry.key for entry in modified if entry.removed}
-        expected_count = len(self.textures) - len(removed_keys)
-        if len(readers) != expected_count:
-            problems.append(f"Expected {expected_count} textures in the saved file, found {len(readers)}.")
-        for entry in modified:
-            if entry.removed and entry.key in readers:
-                problems.append(f"'{entry.name}' is still in the saved file.")
-        if removed_keys:
-            problems.extend(_dangling_references(env, removed_keys))
-        expected = {entry.key: entry for entry in modified if entry.override is not None}
+        if len(readers) != len(self.textures):
+            problems.append(f"Texture count changed from {len(self.textures)} to {len(readers)}.")
+        expected = {entry.key: entry for entry in modified}
         for key, reader in readers.items():
             try:
                 data = reader.read()
@@ -568,6 +568,8 @@ class AvatarBundle:
                 entry = expected.get(key)
                 if entry is not None and image.size != entry.override.size:
                     problems.append(f"'{entry.name}' is {image.size}, expected {entry.override.size}.")
+                if entry is not None and entry.transparent and image.convert("RGBA").getchannel("A").getextrema()[1] != 0:
+                    problems.append(f"'{entry.name}' was meant to be transparent but still has opaque pixels.")
             except Exception as exc:
                 problems.append(f"A texture failed to decode: {exc}")
         return problems
@@ -592,8 +594,8 @@ class AvatarBundle:
         lines.append("TEXTURES")
         for entry in self.textures:
             state = ""
-            if entry.removed:
-                state = "  -> will be removed from the file"
+            if entry.transparent:
+                state = "  -> made transparent"
             elif entry.modified:
                 state = f"  -> replaced with {entry.override_label}"
             lines.append(f"  {entry.name}   [{entry.info_line}]{state}")
@@ -625,123 +627,9 @@ class AvatarBundle:
         return "\n".join(lines)
 
 
-def _pointer_patterns(path_id: int) -> Tuple[bytes, bytes]:
-    return struct.pack("<q", path_id), struct.pack(">q", path_id)
-
-
-def _clear_pointers(node, path_ids: set) -> int:
-    """Set every in-file object pointer to one of path_ids to null. Returns how many were cleared."""
-    cleared = 0
-    if isinstance(node, dict):
-        if set(node.keys()) == {"m_FileID", "m_PathID"}:
-            if not node["m_FileID"] and node["m_PathID"] in path_ids:
-                node["m_PathID"] = 0
-                return 1
-            return 0
-        for value in node.values():
-            cleared += _clear_pointers(value, path_ids)
-    elif isinstance(node, (list, tuple)):
-        for value in node:
-            cleared += _clear_pointers(value, path_ids)
-    return cleared
-
-
-def _trim_preload_table(tree: dict, path_ids: set) -> bool:
-    """Drop removed objects from an AssetBundle's preload table and keep the index ranges valid."""
-    table = tree.get("m_PreloadTable")
-    if not isinstance(table, list):
-        return False
-    gone = [i for i, p in enumerate(table) if not p.get("m_FileID") and p.get("m_PathID") in path_ids]
-    container = tree.get("m_Container") or []
-    kept = [pair for pair in container
-            if not (not pair[1]["asset"].get("m_FileID") and pair[1]["asset"].get("m_PathID") in path_ids)]
-    if not gone and len(kept) == len(container):
-        return False
-    infos = [pair[1] for pair in kept]
-    if isinstance(tree.get("m_MainAsset"), dict):
-        infos.append(tree["m_MainAsset"])
-    for index in reversed(gone):
-        for info in infos:
-            start, size = info.get("preloadIndex", 0), info.get("preloadSize", 0)
-            if start > index:
-                info["preloadIndex"] = start - 1
-            elif start <= index < start + size:
-                info["preloadSize"] = size - 1
-        del table[index]
-    tree["m_Container"] = kept
-    return True
-
-
-def remove_textures(env, keys: List[TexKey]) -> List[str]:
-    """Delete texture objects from a loaded environment and empty every reference to them.
-
-    Returns notes about references that could not be cleared (they are harmless: Unity
-    treats a pointer to an object that is not there as an empty slot).
-    """
-    notes: List[str] = []
-    by_file: Dict[str, set] = {}
-    for file_name, path_id in keys:
-        by_file.setdefault(file_name, set()).add(path_id)
-
-    for assets_file in env.assets:
-        path_ids = by_file.get(assets_file.name)
-        if not path_ids:
-            continue
-        patterns = [pattern for path_id in path_ids for pattern in _pointer_patterns(path_id)]
-        for obj in list(assets_file.objects.values()):
-            if obj.path_id in path_ids:
-                continue
-            try:
-                raw = bytes(obj.get_raw_data())
-            except Exception:
-                raw = None
-            # Only objects whose bytes contain one of the ids can point at the texture.
-            if raw is not None and not any(pattern in raw for pattern in patterns):
-                continue
-            try:
-                tree = obj.read_typetree()
-                if obj.type.name == "AssetBundle":
-                    changed = _trim_preload_table(tree, path_ids)
-                else:
-                    changed = _clear_pointers(tree, path_ids) > 0
-                if changed:
-                    obj.save_typetree(tree)
-            except Exception as exc:
-                notes.append(f"A reference in a {obj.type.name} object could not be cleared ({exc}).")
-        for path_id in path_ids:
-            assets_file.objects.pop(path_id, None)
-        if hasattr(assets_file, "mark_changed"):
-            assets_file.mark_changed()
-    return notes
-
-
-def _dangling_references(env, keys: set) -> List[str]:
-    """After a save: report anything that still points at a removed texture."""
-    problems: List[str] = []
-    by_file: Dict[str, set] = {}
-    for file_name, path_id in keys:
-        by_file.setdefault(file_name, set()).add(path_id)
-    for assets_file in env.assets:
-        path_ids = by_file.get(assets_file.name)
-        if not path_ids:
-            continue
-        patterns = [pattern for path_id in path_ids for pattern in _pointer_patterns(path_id)]
-        for obj in assets_file.objects.values():
-            try:
-                raw = bytes(obj.get_raw_data())
-                if not any(pattern in raw for pattern in patterns):
-                    continue
-                tree = obj.read_typetree()
-                hits = _clear_pointers(tree, path_ids)
-                if hits:
-                    problems.append(f"A {obj.type.name} object still points at a removed texture.")
-            except Exception:
-                continue
-    return problems
-
-
-def write_texture(data, image: Image.Image) -> None:
-    """Encode an image into a Texture2D, keeping its format and a full mipmap chain.
+def write_texture(data, image: Image.Image, target_format=None) -> None:
+    """Encode an image into a Texture2D, keeping its format (unless target_format is given)
+    and a full mipmap chain.
 
     UnityPy's own setter writes a single mip level, which makes a texture shimmer
     when the avatar is small on screen. When the original had mipmaps they are
@@ -749,7 +637,7 @@ def write_texture(data, image: Image.Image) -> None:
     """
     image = image.convert("RGBA")
     had_mips = int(getattr(data, "m_MipCount", 1) or 1) > 1
-    data.set_image(image, target_format=data.m_TextureFormat, mipmap_count=1)
+    data.set_image(image, target_format=target_format or data.m_TextureFormat, mipmap_count=1)
     if not had_mips or max(image.size) <= 4:
         return
 

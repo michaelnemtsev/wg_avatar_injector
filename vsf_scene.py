@@ -52,6 +52,14 @@ class SceneMaterial:
     slots: Dict[str, Optional[TexKey]] = field(default_factory=dict)  # every texture slot, None when empty
     defaults: Dict[str, str] = field(default_factory=dict)  # the shader's default texture per slot
     vectors: Dict[str, Tuple[float, ...]] = field(default_factory=dict)  # colour and vector properties
+    properties: frozenset = frozenset()  # every property the shader declares (empty if it cannot be read)
+
+    def declares(self, name: str) -> bool:
+        """Does this material's shader have the property? Saved values alone do not count when the
+        shader can be read, because a material keeps values from shaders it used before."""
+        if self.properties:
+            return name in self.properties
+        return name in self.slots or name in self.vectors
 
 
 VERTEX_FLOATS = 9  # position (3), normal (3), uv (2), alpha-cut strength (1)
@@ -231,7 +239,8 @@ class Scene:
         uv = np.asarray(uv, dtype=np.float64).reshape(-1, 2)
         alpha = self._alpha(material.slots.get(slot))
         if alpha is None:
-            default = material.defaults.get(slot, "white")
+            # Empty slot: the shader's declared default. A slot nobody declares reads as transparent.
+            default = material.defaults.get(slot, "white" if slot in material.slots else "black")
             return np.full(len(uv), DEFAULT_TEXTURE_ALPHA.get(default, 1.0))
         height, width = alpha.shape
         x = (uv[:, 0] % 1.0) * width - 0.5
@@ -245,27 +254,46 @@ class Scene:
         return top * (1 - fy) + bottom * fy
 
     def _vertex_rules(self, batch_index: int, part: _Part, corners: np.ndarray):
-        """Reproduce the vertex stage of the shaders listed in RULE_SHADERS."""
+        """Reproduce the vertex stage of the shaders listed in RULE_SHADERS.
+
+        These shaders have changed over time (a second hat came and went), and the compiled code
+        in a bundle cannot be read. Each test is therefore applied only when the shader in this
+        particular file declares the property it works with, so older and newer exports both
+        preview correctly. A property the shader does not declare is never sampled.
+        """
         material = self.materials[self.batches[batch_index].material]
         count = len(corners)
+        has = material.declares
         if material.shader == "Hoggy/Hat":
-            # The hat is removed where its texture is transparent at the vertex's on/off spot (second
-            # UV set), or when the texture of the hat that replaces it is painted at that hat's spot.
+            # The hat is removed where its texture is transparent at the vertex's on/off spot,
+            # which every vertex carries in its second UV set.
             spots = part.uv1[corners] if part.uv1 is not None else np.zeros((count, 2))
-            painted = self.sample_alpha(material, "_MainTex", spots)
-            probe = material.vectors.get("_OverrideProbe", (0.5, 0.5, 0.0, 0.0))
-            replaced = self.sample_alpha(material, "_OverrideTex", np.array([probe[:2]]))[0]
-            hidden = (painted < 0.5) | (replaced >= 0.5)
-            # Vertex colour red marks parts whose transparent pixels are cut away (the badge).
-            cut = part.colours[corners, 0] if part.colours is not None else None
+            hidden = self.sample_alpha(material, "_MainTex", spots) < 0.5
+            cut = None
+            if has("_OverrideTex"):
+                # Two-hat version: this hat steps aside when the texture of the hat that replaces it
+                # is painted at that hat's spot, and parts with red vertex colour (the badge) have
+                # their transparent pixels cut away.
+                probe = material.vectors.get("_OverrideProbe", (0.5, 0.5, 0.0, 0.0))
+                if self.sample_alpha(material, "_OverrideTex", np.array([probe[:2]]))[0] >= 0.5:
+                    hidden = np.ones(count, dtype=bool)
+                cut = part.colours[corners, 0] if part.colours is not None else None
             return hidden, cut
         if material.shader == "Hoggy/Hair":
-            # The hair steps aside while either hat texture is painted at its on/off spot,
-            # unless the tint's alpha is raised (the "hide hat" expression does that).
-            probes = material.vectors.get("_HatProbes", (0.5, 0.5, 0.5, 0.5))
-            worn = max(self.sample_alpha(material, "_HatTex", np.array([probes[0:2]]))[0],
-                       self.sample_alpha(material, "_HatTex2", np.array([probes[2:4]]))[0])
-            if worn >= 0.5 and material.colour[3] < 0.5:
+            # The hair steps aside while a hat texture is painted at its on/off spot.
+            if has("_HatProbes"):
+                # Two-hat version: both spots live in one vector, and a tint alpha of 0.5 or more
+                # keeps the hair regardless (its "hide hat" expression raises it).
+                probes = material.vectors.get("_HatProbes", (0.5, 0.5, 0.5, 0.5))
+                worn = self.sample_alpha(material, "_HatTex", np.array([probes[0:2]]))[0]
+                if has("_HatTex2"):
+                    worn = max(worn, self.sample_alpha(material, "_HatTex2", np.array([probes[2:4]]))[0])
+                keep = material.colour[3] >= 0.5
+            else:
+                probe = material.vectors.get("_HatProbe", (0.5, 0.5, 0.0, 0.0))
+                worn = self.sample_alpha(material, "_HatTex", np.array([probe[0:2]]))[0] if has("_HatTex") else 0.0
+                keep = False
+            if worn >= 0.5 and not keep:
                 return np.ones(count, dtype=bool), None
         return None, None
 
@@ -477,6 +505,11 @@ def _material_from(material, file_name: str, bundle: AvatarBundle) -> SceneMater
     result = SceneMaterial(name=getattr(material, "m_Name", "") or "material", shader=shader_name(material))
     saved = material.m_SavedProperties
     result.defaults = _shader_texture_defaults(material)
+    try:
+        result.properties = frozenset(
+            str(prop.m_Name) for prop in material.m_Shader.read().m_ParsedForm.m_PropInfo.m_Props)
+    except Exception:
+        result.properties = frozenset()
     transforms: Dict[str, Tuple[float, float, float, float]] = {}
     runtime_slots = set()  # slots fed by a render texture, which only has content while VSeeFace runs
     for slot, tex_env in _pairs(getattr(saved, "m_TexEnvs", None)):
